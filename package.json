@@ -17,6 +17,7 @@
     "tudo": "node scripts/tudo.mjs",
     "senha": "node scripts/senha.mjs",
     "typecheck": "tsc --noEmit",
+    "test": "node --import tsx --test \"src/**/*.test.ts\"",
     "postinstall": "node scripts/db.mjs --gerar || true"
   },
   "dependencies": {

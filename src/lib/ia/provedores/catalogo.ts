@@ -34,8 +34,9 @@ export const CATALOGO_IA: Record<ProvedorIA, InfoProvedor> = {
   GOOGLE: {
     nome: "Google (Gemini)",
     ondePegar: "https://aistudio.google.com/apikey",
-    modeloPadrao: "gemini-2.5-flash",
-    modelos: ["gemini-2.5-pro", "gemini-2.5-flash"],
+    // gemini-2.5-flash saiu para contas novas (404 apontando a 3.5-flash-lite).
+    modeloPadrao: "gemini-3.5-flash-lite",
+    modelos: ["gemini-3.5-flash-lite", "gemini-2.5-pro", "gemini-2.5-flash"],
     leImagem: true,
   },
   DEEPSEEK: {

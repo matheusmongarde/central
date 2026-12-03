@@ -79,34 +79,88 @@ export function mascarar(texto: string, chave: string): string {
   return t.replace(PADRAO_CHAVE, "[chave]");
 }
 
+/** Quanto do texto do provedor cabe na mensagem mostrada ao dono. */
+const MAX_DETALHE = 240;
+
+const CAMPOS_MENSAGEM = ["message", "detail", "error_description", "msg"];
+
+/** Acha a mensagem dentro do JSON de erro (OpenAI, Gemini, Anthropic, OpenRouter...). */
+function acharMensagem(valor: unknown, profundidade = 0): string {
+  if (!valor || typeof valor !== "object" || profundidade > 3) return "";
+  const obj = valor as Record<string, unknown>;
+  for (const campo of CAMPOS_MENSAGEM) {
+    const v = obj[campo];
+    if (typeof v === "string" && v.trim()) return v.trim();
+  }
+  for (const campo of ["error", "errors", "detail"]) {
+    const v = obj[campo];
+    if (typeof v === "string" && v.trim()) return v.trim();
+    if (Array.isArray(v) && v.length) {
+      const interna = acharMensagem(v[0], profundidade + 1);
+      if (interna) return interna;
+    }
+    const interna = acharMensagem(v, profundidade + 1);
+    if (interna) return interna;
+  }
+  return "";
+}
+
+/**
+ * A mensagem real do provedor (não a frase genérica da Central).
+ * JSON: tira `error.message`; texto puro: usa o corpo; HTML: ignora.
+ */
+export function mensagemDoProvedor(corpo: string): string {
+  try {
+    const mensagem = acharMensagem(JSON.parse(corpo) as unknown);
+    if (mensagem) return mensagem;
+  } catch {
+    // Corpo não é JSON: cai no texto cru abaixo.
+  }
+  const texto = corpo.trim();
+  return texto.startsWith("<") ? "" : texto;
+}
+
+/** "(status: mensagem do provedor)", sem a chave e curto; undefined quando não há o que mostrar. */
+function detalheDoErro(status: number, corpo: string, chave: string): string | undefined {
+  const mensagem = mascarar(mensagemDoProvedor(corpo), chave).replace(/\s+/g, " ").trim();
+  if (!mensagem) return undefined;
+  const curta = mensagem.length > MAX_DETALHE ? `${mensagem.slice(0, MAX_DETALHE - 1)}…` : mensagem;
+  return `${status}: ${curta}`;
+}
+
 /** Classifica a resposta de erro HTTP pelo status e pelo texto devolvido. */
 export function erroHttp(provedor: ProvedorIA, status: number, corpo: string, chave: string): ErroProvedor {
   const c = corpo.toLowerCase();
+  const erro = (tipo: TipoErroProvedor) => new ErroProvedor(provedor, tipo, status, detalheDoErro(status, corpo, chave));
+
+  // Gemini usa 429 para cota, mesmo quando o texto cita "billing"/"plan":
+  // é limite de uso, não conta sem crédito.
+  if (provedor === "GOOGLE" && status === 429) return erro("limite");
   if (
     status === 402 ||
     /credit balance|insufficient_quota|insufficient balance|exceeded your current quota|billing|no credits|doesn't have any credits|purchase credits/.test(
       c,
     )
   )
-    return new ErroProvedor(provedor, "sem_credito", status);
+    return erro("sem_credito");
   if (
     status === 401 ||
     /api key not valid|api_key_invalid|invalid api key|incorrect api key|invalid x-api-key|invalid_api_key|authentication_error|unauthorized/.test(
       c,
     )
   )
-    return new ErroProvedor(provedor, "chave_invalida", status);
+    return erro("chave_invalida");
   if (
     status === 404 ||
     /model_not_found|not_found_error|model not exist|model .*(not found|does not exist)|invalid model|unknown model|no such model/.test(
       c,
     )
   )
-    return new ErroProvedor(provedor, "modelo_inexistente", status);
-  if (status === 403) return new ErroProvedor(provedor, "chave_invalida", status);
-  if (status === 429) return new ErroProvedor(provedor, "limite", status);
-  if (status >= 500) return new ErroProvedor(provedor, "indisponivel", status);
-  return new ErroProvedor(provedor, "outro", status, `${status}: ${mascarar(corpo, chave).slice(0, 300)}`);
+    return erro("modelo_inexistente");
+  if (status === 403) return erro("chave_invalida");
+  if (status === 429) return erro("limite");
+  if (status >= 500) return erro("indisponivel");
+  return erro("outro");
 }
 
 /** fetch com timeout, convertendo falha de rede/timeout em ErroProvedor. */
