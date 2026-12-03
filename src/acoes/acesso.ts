@@ -3,7 +3,7 @@
 import { redirect } from "next/navigation";
 import { z } from "zod";
 
-import { enderecoPublico, instalado, marcarPasso } from "@/lib/config";
+import { enderecoDosLinks, instalado, marcarPasso } from "@/lib/config";
 import { aleatorio, conferirSenha, hashSenha, sha256 } from "@/lib/cripto";
 import { db } from "@/lib/db";
 import { EmailIndisponivel, enviarEmail } from "@/lib/email";
@@ -67,11 +67,19 @@ export async function pedirNovaSenha(_: Resultado, f: FormData): Promise<Resulta
   const email = String(f.get("email") ?? "").trim().toLowerCase();
   const neutro: Resultado = { ok: true, mensagem: "Se esse e-mail tem conta, o link chegou. Vale por 1 hora." };
   if (!freio(`senha:${email}`)) return neutro;
+  // Antes de procurar a conta: o link do e-mail não pode sair de um endereço
+  // que o cliente escolheu (Host forjado = token entregue ao atacante).
+  const base = await enderecoDosLinks();
+  if (!base)
+    return {
+      ok: false,
+      mensagem: "O endereço público da Central ainda não está configurado: salve em Configurações ou defina APP_URL. Sem ele, o link do e-mail poderia apontar para outro site.",
+    };
   const u = await db.user.findUnique({ where: { email } });
   if (!u) return neutro;
   const token = aleatorio(32);
   await db.tokenSenha.create({ data: { usuarioId: u.id, hash: sha256(token), expiraEm: new Date(Date.now() + 3_600_000) } });
-  const link = `${await enderecoPublico()}/redefinir/${token}`;
+  const link = `${base}/redefinir/${token}`;
   try {
     await enviarEmail(u.email, "Trocar a senha", `<p>Para criar uma senha nova, abra o link (vale por 1 hora):</p><p><a href="${link}">${link}</a></p><p>Se não foi você, ignore este e-mail.</p>`);
   } catch (e) {
@@ -90,10 +98,21 @@ export async function redefinirSenha(_: Resultado, f: FormData): Promise<Resulta
   const token = String(f.get("token") ?? "");
   const r = senhaForte.safeParse(String(f.get("senha") ?? ""));
   if (!r.success) return { ok: false, mensagem: r.error.issues[0].message };
-  const t = await db.tokenSenha.findUnique({ where: { hash: sha256(token) } });
-  if (!t || t.usadoEm || t.expiraEm < new Date()) return { ok: false, mensagem: "Link vencido ou já usado. Peça outro." };
+  const t = await db.tokenSenha.findUnique({ where: { hash: sha256(token) }, select: { id: true, usuarioId: true } });
+  if (!t) return { ok: false, mensagem: "Link vencido ou já usado. Peça outro." };
+  // Uso único de verdade: marca como usado ANTES de trocar a senha, com um
+  // updateMany condicionado a usadoEm nulo. Dois pedidos ao mesmo tempo (o
+  // token vazado e a vítima clicando) disputam a mesma linha: só um leva
+  // count = 1; o outro cai no aviso. Antes, os dois passavam na leitura e a
+  // senha era trocada duas vezes.
+  const tomado = await db.tokenSenha.updateMany({
+    where: { id: t.id, usadoEm: null, expiraEm: { gt: new Date() } },
+    data: { usadoEm: new Date() },
+  });
+  if (tomado.count !== 1) return { ok: false, mensagem: "Link vencido ou já usado. Peça outro." };
   const u = await db.user.update({ where: { id: t.usuarioId }, data: { senhaHash: await hashSenha(r.data), versaoSessao: { increment: 1 } } });
-  await db.tokenSenha.update({ where: { id: t.id }, data: { usadoEm: new Date() } });
+  // Os outros links que já estavam na caixa de entrada param de valer.
+  await db.tokenSenha.deleteMany({ where: { usuarioId: t.usuarioId, id: { not: t.id }, usadoEm: null } });
   await abrirSessao(u.id, u.versaoSessao);
   redirect("/central");
 }

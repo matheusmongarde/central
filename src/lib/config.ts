@@ -142,16 +142,74 @@ export async function salvarGeral(c: Partial<ConfigGeral>) {
   await gravar("geral", JSON.stringify({ ...(await configGeral()), ...c }));
 }
 
-/** Endereço público: o que foi salvo, APP_URL, ou o da própria requisição. */
+/**
+ * Host de cabeçalho só passa se for um hostname plausível. Barra, arroba,
+ * espaço e "host:porta:extra" caem fora: é o que impede um `Host:
+ * atacante.example/x` ou `a@b` de virar endereço de link.
+ */
+function hostDeCabecalho(valor: string | null | undefined): string | null {
+  const bruto = valor?.trim().toLowerCase();
+  if (!bruto || bruto.length > 260) return null;
+  if (bruto.startsWith("[")) {
+    const ipv6 = /^\[[0-9a-f:]+\](?::\d{1,5})?$/.exec(bruto);
+    return ipv6 ? bruto : null;
+  }
+  if (!/^[a-z0-9.-]+(?::\d{1,5})?$/.test(bruto)) return null;
+  const nome = bruto.split(":")[0]!;
+  if (nome.split(".").some((rotulo) => rotulo.length === 0 || rotulo.startsWith("-") || rotulo.endsWith("-"))) return null;
+  return bruto;
+}
+
+/** localhost, 127.0.0.0/8, ::1, *.local e as faixas privadas: o dono da máquina. */
+function enderecoLocal(host: string): boolean {
+  const nome = host.startsWith("[") ? host.slice(0, host.indexOf("]") + 1) : host.split(":")[0]!;
+  if (nome === "localhost" || nome === "[::1]" || nome.endsWith(".localhost") || nome.endsWith(".local")) return true;
+  const m = /^(\d{1,3})\.(\d{1,3})\.\d{1,3}\.\d{1,3}$/.exec(nome);
+  if (!m) return false;
+  const a = Number(m[1]);
+  const b = Number(m[2]);
+  return a === 127 || a === 10 || (a === 192 && b === 168) || (a === 172 && b >= 16 && b <= 31);
+}
+
+/** De onde vem o endereço: configuração do dono ou cabeçalho de quem chamou. */
+async function cabecalhosDaRequisicao(req?: Request): Promise<Headers | null> {
+  if (req) return req.headers;
+  return import("next/headers").then((m) => m.headers()).catch(() => null);
+}
+
+/**
+ * Endereço público, para MOSTRAR na tela: o salvo em Configurações, o APP_URL,
+ * ou o Host desta requisição. `x-forwarded-host` só entra com TRUST_PROXY=1:
+ * sem proxy de confiança na frente, qualquer cliente manda o valor que quiser.
+ */
 export async function enderecoPublico(req?: Request): Promise<string> {
   const salvo = (await configGeral()).appUrl || process.env.APP_URL || "";
   if (salvo) return salvo.replace(/\/+$/, "");
-  const h = req?.headers ?? (await import("next/headers").then((m) => m.headers()).catch(() => null));
-  if (h) {
-    const host = h.get("x-forwarded-host") ?? h.get("host");
-    if (host) return `${h.get("x-forwarded-proto") ?? (host.startsWith("localhost") || host.startsWith("127.") ? "http" : "https")}://${host}`;
+  const h = await cabecalhosDaRequisicao(req);
+  const confiaNoProxy = process.env.TRUST_PROXY === "1";
+  const encaminhado = confiaNoProxy ? hostDeCabecalho(h?.get("x-forwarded-host")) : null;
+  const host = encaminhado ?? hostDeCabecalho(h?.get("host"));
+  if (host) {
+    const http = enderecoLocal(host) || (confiaNoProxy && h?.get("x-forwarded-proto") === "http");
+    return `${http ? "http" : "https"}://${host}`;
   }
   return "http://localhost:3000";
+}
+
+/**
+ * Endereço que pode ir DENTRO DE UM E-MAIL (link de redefinir senha): só o
+ * configurado. O Host de uma requisição é do cliente — quem pede o link com
+ * `Host: atacante.example` recebe um link no domínio dele e fica com o token
+ * quando a vítima clica. Sem endereço configurado, só vale endereço local
+ * (desenvolvimento); fora disso, devolve null e quem chamou avisa o dono.
+ */
+export async function enderecoDosLinks(): Promise<string | null> {
+  const configurado = ((await configGeral()).appUrl || process.env.APP_URL || process.env.OAUTH_BASE_URL || "").trim().replace(/\/+$/, "");
+  if (configurado) return configurado;
+  const h = await cabecalhosDaRequisicao();
+  const host = hostDeCabecalho(h?.get("host"));
+  if (host && (enderecoLocal(host) || process.env.TRUST_PROXY === "1")) return `${enderecoLocal(host) ? "http" : "https"}://${host}`;
+  return null;
 }
 
 /** A instalação começou? (Existe ao menos um usuário.) */
